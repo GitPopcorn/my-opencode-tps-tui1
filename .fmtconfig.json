@@ -1,0 +1,16 @@
+{
+	"schemaVersion": 1,
+	"id": "my-opencode-tps-tui1",
+	"enabled": true,
+	"excludeDirs": [
+		".loadtest"
+	],
+	"fixturePaths": [],
+	"exemptPaths": [],
+	"indentStyleOverrides": {},
+	"gofmtManaged": false,
+	"notes": [
+		"[.loadtest] 是本仓的压测产物目录",
+		"旧配置 [fmt-profiles/my-opencode-tps-tui1.json] 的 28 条 [excludeDirs] 已按层重新分配: 产物与工具私有目录由 [collect.mjs] 的 [DEFAULT_EXCLUDE_DIRS] 地板层覆盖, [logs] 与 [tmp] 与 [.tmp] 与 [patches] 与 [bundles] 与 [_gsdata_] 由全局层 [~/.agents/fmt/.fmtconfig.json] 覆盖, 项目层只保留 [.loadtest]"
+	]
+}
