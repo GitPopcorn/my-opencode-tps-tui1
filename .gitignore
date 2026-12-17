@@ -12,3 +12,13 @@ node_modules/
 
 # ZVec-Grep 索引文件
 .zvec-grep/
+
+# 临时文件
+tmp/
+*.tmp
+*.temp
+
+# 备份文件
+bak/
+*.bak
+*.backup
