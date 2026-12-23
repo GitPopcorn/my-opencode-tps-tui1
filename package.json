@@ -1,11 +1,10 @@
 {
 	"name": "my-opencode-tps-tui1",
 	"version": "1.1.0",
-	"description": "TPS / 词元 / 时延 HUD，渲染在 OpenCode 1.x TUI 的会话提示行右侧",
+	"description": "TPS / 词元 / 时延 HUD，支持 OpenCode V1 与 V2 TUI 插件入口",
 	"type": "module",
 	"license": "MIT",
 	"exports": {
-		".": "./tui.tsx",
 		"./tui": "./tui.tsx",
 		"./package.json": "./package.json"
 	},

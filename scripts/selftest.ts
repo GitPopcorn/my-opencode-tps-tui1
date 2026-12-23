@@ -20,6 +20,7 @@ import {
 } from "../src/metrics.js";
 import { composeSidebarLines, buildLine, displayValue, displayWidth, fieldValue } from "../src/render.js";
 import type { FieldEntry } from "../src/render.js";
+import { applyV2Event, V2_EVENT_TYPES } from "../src/v2.js";
 
 // ===== ===== ===== ===== [常量] ===== ===== ===== =====
 
@@ -383,6 +384,320 @@ check("hideEmpty 滤掉无数据行", composeSidebarLines(emptyEntries, resolveC
 check("hideEmpty 关闭时用占位文本", composeSidebarLines(emptyEntries, resolveConfig({ emptyText: "0" }), sideLayout).join("|"), "  TPS  3.32|  TTFT 0");
 check("全字段被过滤返回空数组", composeSidebarLines([{ field: "TTFT", value: EMPTY }], resolveConfig({ hideEmpty: true }), sideLayout).length, 0);
 check("STS 不参与无数据过滤", composeSidebarLines([{ field: "STS", value: EMPTY }], resolveConfig({ hideEmpty: true }), sideLayout).join("|"), "  STS -");
+
+// ===== ===== ===== ===== [区段六：V2 事件适配层] ===== ===== ===== =====
+
+// STEP 事件清单覆盖与去重：subscription 列表与 applyV2Event 分支一一对应
+
+console.log("== V2 事件清单 ==");
+check(
+	"清单包含关键事件",
+	V2_EVENT_TYPES.includes("session.step.ended")
+		&& V2_EVENT_TYPES.includes("session.text.delta")
+		&& V2_EVENT_TYPES.includes("session.usage.updated")
+		&& V2_EVENT_TYPES.includes("session.deleted"),
+	true,
+);
+check("清单无重复", new Set(V2_EVENT_TYPES).size, V2_EVENT_TYPES.length);
+
+// STEP 单会话完整回放：execution.started → step.started → first-token → delta → tool → ended → usage → succeeded
+
+console.log("== V2 单轮事件回放 ==");
+const v2state = freshState();
+const v2sid = "ses_v2";
+let v2r = applyV2Event(v2state, { id: "e1", created: 500, type: "session.execution.started", data: { sessionID: v2sid } });
+check("execution.started 强刷", v2r.refresh, "force");
+check("execution.started 锚定请求起点", v2state.sessions[v2sid].turn.requestStartAt, 500);
+check("execution.started 进入 busy", v2state.sessions[v2sid].status, "busy");
+
+v2r = applyV2Event(v2state, {
+	id: "e2",
+	created: 600,
+	type: "session.step.started",
+	data: { sessionID: v2sid, assistantMessageID: "m1", started: 1000 },
+});
+check("step.started 登记消息计时起点", v2state.sessions[v2sid].timing.m1.requestStartAt, 1000);
+check("step.started 保持 busy", v2state.sessions[v2sid].status, "busy");
+
+v2r = applyV2Event(v2state, {
+	id: "e3",
+	created: 1500,
+	type: "session.step.first-token",
+	data: { sessionID: v2sid, assistantMessageID: "m1" },
+});
+check("first-token 锚定 TTFT", v2state.sessions[v2sid].turn.ttftMs, 500);
+check("first-token 节流刷新", v2r.refresh, "throttle");
+
+v2r = applyV2Event(v2state, {
+	id: "e4",
+	created: 1600,
+	type: "session.text.delta",
+	data: { sessionID: v2sid, assistantMessageID: "m1", ordinal: 0, delta: "x".repeat(50) },
+});
+check("text.delta 节流刷新", v2r.refresh, "throttle");
+applyV2Event(v2state, {
+	id: "e5",
+	created: 1700,
+	type: "session.reasoning.delta",
+	data: { sessionID: v2sid, assistantMessageID: "m1", ordinal: 0, delta: "y".repeat(10) },
+});
+check("delta 累计在飞字节", v2state.sessions[v2sid].turn.pendingBytes, 60);
+check("delta 不改写首字时刻", v2state.sessions[v2sid].timing.m1.firstTextAt, 1500);
+const v2stream = buildReadout(v2state, v2sid, 3100, config);
+check("V2 流式中实时 TPS", fieldValue("TPS", v2stream, config), "8.00");
+
+v2r = applyV2Event(v2state, {
+	id: "e6",
+	created: 1800,
+	type: "session.tool.called",
+	data: { sessionID: v2sid, assistantMessageID: "m1", id: "t1" },
+});
+check("tool.called 丢弃实时窗口", v2state.sessions[v2sid].live, undefined);
+check("tool.called 记录工具收尾时间", v2state.sessions[v2sid].timing.m1.lastToolCallAt, 1800);
+
+v2r = applyV2Event(v2state, {
+	id: "e7",
+	created: 2500,
+	type: "session.step.ended",
+	data: {
+		sessionID: v2sid,
+		assistantMessageID: "m1",
+		finish: "stop",
+		tokens: { input: 10, output: 300, reasoning: 20, cache: { read: 0, write: 0 } },
+		cost: 0,
+	},
+});
+check("step.ended 返回词元增量", v2r.completed?.tokens, 320);
+check("step.ended 结算本轮词元", v2state.sessions[v2sid].turn.tokens, 320);
+check("step.ended 结算生成时长", v2state.sessions[v2sid].turn.activeMs, 1000);
+check("step.ended 清理计时明细", v2state.sessions[v2sid].timing.m1, undefined);
+
+v2r = applyV2Event(v2state, {
+	id: "e8",
+	created: 2900,
+	type: "session.usage.updated",
+	data: { sessionID: v2sid, cost: 1, tokens: { input: 10, output: 3000, reasoning: 500, cache: { read: 0, write: 0 } } },
+});
+check("usage.updated 写入权威累计", v2state.sessions[v2sid].usageTokens, 3500);
+
+v2r = applyV2Event(v2state, {
+	id: "e9",
+	created: 3000,
+	type: "session.execution.succeeded",
+	data: { sessionID: v2sid },
+});
+check("execution.succeeded 进入 idle", v2state.sessions[v2sid].status, "idle");
+const v2idle = buildReadout(v2state, v2sid, 9000, config);
+check("V2 idle 后 TOTAL_TK 取 usage 权威值", fieldValue("TOTAL_TK", v2idle, config), "3.5k");
+check("V2 idle 后 AVG_TPS 用本地追踪词元", fieldValue("AVG_TPS", v2idle, config), "320");
+check("V2 idle 后 TOKEN 取本轮", fieldValue("TOKEN", v2idle, config), "320");
+check("V2 idle 后 TTFT", fieldValue("TTFT", v2idle, config), "500ms");
+check("V2 idle 后 DUR 冻结", fieldValue("DUR", v2idle, config), "2s");
+check("V2 idle 后 STS Ready", fieldValue("STS", v2idle, config), "Ready");
+check("V2 idle 后 active=false", v2idle.active, false);
+
+// STEP 幂等与新一轮：重复 execution.started 不清轮，重复 step.ended 不重复计数
+
+console.log("== V2 幂等与新一轮 ==");
+v2r = applyV2Event(v2state, { id: "e1", created: 6000, type: "session.execution.started", data: { sessionID: v2sid } });
+check("重复 execution.started 不改请求起点", v2state.sessions[v2sid].turn.requestStartAt, 500);
+check("重复 execution.started 不清 TOKEN", v2state.sessions[v2sid].turn.tokens, 320);
+v2r = applyV2Event(v2state, {
+	id: "e10",
+	created: 2500,
+	type: "session.step.ended",
+	data: { sessionID: v2sid, assistantMessageID: "m1", finish: "stop", tokens: { output: 300, reasoning: 20 } },
+});
+check("重复 step.ended 不重复计数", v2r.completed?.tokens, 0);
+check("重复 step.ended 后 TOKEN 不变", v2state.sessions[v2sid].turn.tokens, 320);
+
+v2r = applyV2Event(v2state, { id: "e11", created: 7000, type: "session.execution.started", data: { sessionID: v2sid } });
+check("新一轮结算累计词元", v2state.sessions[v2sid].committed.tokens, 320);
+check("新一轮重置本轮词元", v2state.sessions[v2sid].turn.tokens, 0);
+check("新一轮锚定新起点", v2state.sessions[v2sid].turn.requestStartAt, 7000);
+check("新一轮 TOTAL_TK 保留", fieldValue("TOTAL_TK", buildReadout(v2state, v2sid, 7100, config), config), "3.5k");
+
+// STEP 状态机：retry.scheduled / session.status busy / status idle 冻结窗口 / session.idle
+
+console.log("== V2 状态机 ==");
+const v2s2 = freshState();
+const s2 = "ses_v2_state";
+applyV2Event(v2s2, { id: "s1", created: 0, type: "session.execution.started", data: { sessionID: s2 } });
+applyV2Event(v2s2, {
+	id: "s2",
+	created: 100,
+	type: "session.retry.scheduled",
+	data: { sessionID: s2, assistantMessageID: "mr", attempt: 3 },
+});
+check("retry.scheduled 进入 retry", v2s2.sessions[s2].status, "retry");
+check("retry.scheduled 记录次数", v2s2.sessions[s2].retryAttempt, 3);
+check("retry 文案", fieldValue("STS", buildReadout(v2s2, s2, 200, config), config), "Retrying #3...");
+applyV2Event(v2s2, { id: "s3", created: 300, type: "session.status", data: { sessionID: s2, status: { type: "busy" } } });
+check("session.status busy 文案", fieldValue("STS", buildReadout(v2s2, s2, 400, config), config), "Waiting...");
+applyV2Event(v2s2, {
+	id: "s4",
+	created: 500,
+	type: "session.step.started",
+	data: { sessionID: s2, assistantMessageID: "mr", started: 500 },
+});
+applyV2Event(v2s2, {
+	id: "s5",
+	created: 700,
+	type: "session.text.delta",
+	data: { sessionID: s2, assistantMessageID: "mr", delta: "hello" },
+});
+check("流式窗口已建立", v2s2.sessions[s2].live === undefined, false);
+applyV2Event(v2s2, { id: "s6", created: 800, type: "session.status", data: { sessionID: s2, status: { type: "idle" } } });
+check("session.status idle 冻结实时窗口", v2s2.sessions[s2].live, undefined);
+check("session.status idle 文案", fieldValue("STS", buildReadout(v2s2, s2, 900, config), config), "Ready");
+const v2s2b = freshState();
+applyV2Event(v2s2b, { id: "s7", created: 0, type: "session.execution.started", data: { sessionID: "ses_v2_idle" } });
+applyV2Event(v2s2b, { id: "s8", created: 10, type: "session.idle", data: { sessionID: "ses_v2_idle" } });
+check("session.idle 兼容监听", v2s2b.sessions["ses_v2_idle"].status, "idle");
+
+// STEP 错误路径：step.failed 有/无 tokens、execution.failed、execution.interrupted 的 shutdown 豁免
+
+console.log("== V2 错误与中断 ==");
+const v2e = freshState();
+const se = "ses_v2_err";
+applyV2Event(v2e, { id: "err1", created: 0, type: "session.execution.started", data: { sessionID: se } });
+applyV2Event(v2e, {
+	id: "err2",
+	created: 10,
+	type: "session.step.started",
+	data: { sessionID: se, assistantMessageID: "me", started: 100 },
+});
+applyV2Event(v2e, { id: "err3", created: 200, type: "session.step.first-token", data: { sessionID: se, assistantMessageID: "me" } });
+const v2fail = applyV2Event(v2e, {
+	id: "err4",
+	created: 600,
+	type: "session.step.failed",
+	data: { sessionID: se, assistantMessageID: "me", error: { type: "x", message: "boom" }, tokens: { output: 42, reasoning: 0 } },
+});
+check("step.failed 返回词元增量", v2fail.completed?.tokens, 42);
+check("step.failed 结算词元", v2e.sessions[se].turn.tokens, 42);
+check("step.failed 标记错误", v2e.sessions[se].errored, true);
+v2r = applyV2Event(v2e, { id: "err5", created: 700, type: "session.execution.failed", data: { sessionID: se, error: { type: "x", message: "boom" } } });
+const v2errout = buildReadout(v2e, se, 800, config);
+check("execution.failed 后 STS Error", fieldValue("STS", v2errout, config), "Error");
+check("step.failed 后 TOKEN 保留", fieldValue("TOKEN", v2errout, config), "42");
+check("execution.failed 后 active=false", v2errout.active, false);
+
+const v2e2 = freshState();
+const se2 = "ses_v2_err2";
+applyV2Event(v2e2, { id: "err6", created: 0, type: "session.execution.started", data: { sessionID: se2 } });
+applyV2Event(v2e2, {
+	id: "err7",
+	created: 1,
+	type: "session.step.started",
+	data: { sessionID: se2, assistantMessageID: "me2", started: 0 },
+});
+const v2fail2 = applyV2Event(v2e2, {
+	id: "err8",
+	created: 100,
+	type: "session.step.failed",
+	data: { sessionID: se2, assistantMessageID: "me2", error: { type: "x", message: "boom" } },
+});
+check("step.failed 无 tokens 增量为 0", v2fail2.completed?.tokens, 0);
+check("step.failed 无 tokens 仍标记错误", v2e2.sessions[se2].errored, true);
+check("step.failed 无 tokens 结束原因 error", v2e2.sessions[se2].turn.lastFinish, "error");
+
+const v2i = freshState();
+const si = "ses_v2_int";
+applyV2Event(v2i, { id: "int1", created: 0, type: "session.execution.started", data: { sessionID: si } });
+const v2shutdown = applyV2Event(v2i, {
+	id: "int2",
+	created: 10,
+	type: "session.execution.interrupted",
+	data: { sessionID: si, reason: "shutdown" },
+});
+check("interrupted shutdown 不改指标", v2shutdown.refresh, "none");
+check("interrupted shutdown 不标错误", v2i.sessions[si].errored, false);
+const v2user = applyV2Event(v2i, {
+	id: "int3",
+	created: 20,
+	type: "session.execution.interrupted",
+	data: { sessionID: si, reason: "user" },
+});
+check("interrupted user 强刷", v2user.refresh, "force");
+check("interrupted user 标记错误", v2i.sessions[si].errored, true);
+check("interrupted user 后 active=false", buildReadout(v2i, si, 30, config).active, false);
+
+// STEP usage.updated 可在没有 step.ended 时撑起 TOTAL_TK；delta 兜底 TTFT
+
+console.log("== V2 兜底路径 ==");
+const v2u = freshState();
+applyV2Event(v2u, { id: "u1", created: 0, type: "session.execution.started", data: { sessionID: "ses_v2_usage" } });
+applyV2Event(v2u, {
+	id: "u2",
+	created: 50,
+	type: "session.usage.updated",
+	data: { sessionID: "ses_v2_usage", cost: 0, tokens: { output: 1234, reasoning: 66 } },
+});
+check("usage.updated 兜底 TOTAL_TK", fieldValue("TOTAL_TK", buildReadout(v2u, "ses_v2_usage", 100, config), config), "1.3k");
+
+const v2d = freshState();
+applyV2Event(v2d, { id: "d1", created: 0, type: "session.execution.started", data: { sessionID: "ses_v2_delta" } });
+applyV2Event(v2d, {
+	id: "d2",
+	created: 10,
+	type: "session.step.started",
+	data: { sessionID: "ses_v2_delta", assistantMessageID: "md", started: 0 },
+});
+applyV2Event(v2d, {
+	id: "d3",
+	created: 700,
+	type: "session.text.delta",
+	data: { sessionID: "ses_v2_delta", assistantMessageID: "md", delta: "hello" },
+});
+check("无 first-token 时 delta 兜底 TTFT", v2d.sessions["ses_v2_delta"].turn.ttftMs, 700);
+
+// STEP 工具边界刷新强度、未知事件、缺失 sessionID 与 session.deleted
+
+console.log("== V2 边界与释放 ==");
+const v2b = freshState();
+const sb = "ses_v2_bound";
+applyV2Event(v2b, { id: "b1", created: 0, type: "session.execution.started", data: { sessionID: sb } });
+applyV2Event(v2b, {
+	id: "b2",
+	created: 1,
+	type: "session.step.started",
+	data: { sessionID: sb, assistantMessageID: "mb", started: 0 },
+});
+check("tool.input.started 强刷", applyV2Event(v2b, {
+	id: "b3",
+	created: 2,
+	type: "session.tool.input.started",
+	data: { sessionID: sb, assistantMessageID: "mb", id: "t1", name: "shell" },
+}).refresh, "force");
+check("tool.progress 节流", applyV2Event(v2b, {
+	id: "b4",
+	created: 3,
+	type: "session.tool.progress",
+	data: { sessionID: sb, assistantMessageID: "mb", id: "t1", metadata: {} },
+}).refresh, "throttle");
+check("tool.called 缺消息 ID 忽略", applyV2Event(v2b, {
+	id: "b5",
+	created: 4,
+	type: "session.tool.called",
+	data: { sessionID: sb, id: "t1" },
+}).refresh, "none");
+check("未知事件忽略", applyV2Event(v2b, { created: 5, type: "unknown.event", data: { sessionID: sb } }).refresh, "none");
+check("缺 sessionID 忽略", applyV2Event(v2b, {
+	created: 6,
+	type: "session.text.delta",
+	data: { assistantMessageID: "mb", delta: "x" },
+}).refresh, "none");
+check("缺消息 ID 的 step.started 忽略", applyV2Event(v2b, {
+	created: 7,
+	type: "session.step.started",
+	data: { sessionID: sb },
+}).refresh, "none");
+check("session.deleted 缺 ID 忽略", applyV2Event(v2b, { created: 8, type: "session.deleted", data: {} }).refresh, "none");
+
+const v2del = applyV2Event(v2b, { id: "b6", created: 9, type: "session.deleted", data: { sessionID: sb } });
+check("session.deleted 标记 deleted", v2del.deleted, true);
+check("session.deleted 释放会话", v2b.sessions[sb], undefined);
 
 // ===== ===== ===== ===== [结果汇总] ===== ===== ===== =====
 

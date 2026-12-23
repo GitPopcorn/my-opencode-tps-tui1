@@ -1,6 +1,6 @@
 # my-opencode-tps-tui1
 
-OpenCode 1.x TUI 的指标 HUD，可在输入框底部与侧边栏两处展示，侧边栏区块可折叠
+OpenCode V1 与 V2 TUI 的指标 HUD，可在输入框底部与侧边栏两处展示，侧边栏区块可折叠
 
 ```
 TPS 60.3 | AVG_TPS 104 | TOKEN 560 | TOTAL_TK 27.45k | TTFT 9s | AVG_TTFT 10s | DUR 2m57s | TOTAL_DUR 26m45s | STS Waiting...
@@ -22,6 +22,7 @@ TPS 60.3 | AVG_TPS 104 | TOKEN 560 | TOTAL_TK 27.45k | TTFT 9s | AVG_TTFT 10s | 
 - 单次对话结束不清零，用户挂机回来看到的是一行完整摘要数据，而不是空占位符
 - 会话忙时耗时逐秒增长，实时关注耗时情况，单次对话结束结算时冻结耗时数据
 - 整行单块渲染，拖拽选中时看到的文本是完整一块，模块之间使用字符作为分隔符，分布均匀
+- 双版本入口：同一包同时提供 V1 的 `tui` 与 V2 的 `setup`，V2 行为差异与降级见「八、V2 适配说明」
 
 ---
 
@@ -55,6 +56,22 @@ TPS 60.3 | AVG_TPS 104 | TOKEN 560 | TOTAL_TK 27.45k | TTFT 9s | AVG_TTFT 10s | 
 重启 TUI 生效，OpenCode 目前不热重载插件
 
 WARN 入口固定为原始 `tui.tsx`，不要配预编译产物；具体原因与安装落点实测见 [docs/install-and-loading.md](docs/install-and-loading.md)
+
+**V2 注册方式**：V2 只从 `cli.json` 的 `plugins` 对象条目读取 TUI 插件 options，V1 仍读 `tui.json` 的 `plugin` 元组，两边 options 要保持一致
+
+```jsonc
+// ~/.config/opencode/cli.json  (按本机 XDG_CONFIG_HOME 取实际路径)
+{
+	"plugins": [
+		{
+			"package": "my-opencode-tps-tui1@latest",
+			"options": {}
+		}
+	]
+}
+```
+
+WARN V2 的本地路径注册只接受目录，配置里指向单个 `tui.tsx` 文件会被丢弃；V2 的 server 清单转发 TUI 插件时会丢 options；本包已移除 `exports["."]`，不要把它加进 `opencode.json` 的 server 插件清单
 
 ---
 
@@ -221,7 +238,7 @@ bun run check-deps  # 把守两条硬规则：无本地 @opentui 依赖、无裸
 bun run probe       # 生成探针副本，插件「没反应」时用它定位
 ```
 
-两套测试当前均 0 失败
+两套测试当前均 0 失败，其中 `selftest` 覆盖 V2 事件适配层，`loadtest` 覆盖 V1 API 桩与 V2 Context 桩两条路径
 
 ---
 
@@ -233,7 +250,51 @@ bun run probe       # 生成探针副本，插件「没反应」时用它定位
 
 ---
 
-## 八、更多文档
+## 八、V2 适配说明
+
+V2 入口走 `setup(ctx)`，复用 `src/config.ts`、`src/format.ts`、`src/metrics.ts`、`src/render.ts` 四个纯逻辑模块，事件字段适配集中在 `src/v2.ts`
+
+### 宿主接线对照
+
+| 能力 | V1 | V2 |
+|---|---|---|
+| 事件订阅 | `api.event.on`，字段在 `event.properties` | `ctx.data.on`，字段在 `event.data` |
+| prompt 槽位 | `session_prompt_right` | `append: "prompt.footer.status"` |
+| 侧边栏内容槽位 | `sidebar_content` (`order: 50`) | `prepend: "sidebar.content"` |
+| 侧边栏底部槽位 | `sidebar_footer` (`single_winner`) | `replace: "sidebar.footer"` |
+| 命令与键位 | `api.keymap.registerLayer` | `ctx.keymap.layer` 命名命令 (id / title / description / group / palette / bind / run) |
+| 折叠持久化 | `api.kv` (带冒号前缀 key) | `ctx.storage.store("sidebar", { initial: { collapsed } })` |
+| 主题 token | `api.theme.current.text / textMuted / accent` | `ctx.theme.text.base / text.muted / hue.accent[500]` |
+| 清理 | `api.lifecycle.onDispose` | `setup` 返回 cleanup 函数 |
+
+### V2 事件映射
+
+| V1 事件 | V2 事件 |
+|---|---|
+| `message.updated` (user 消息) | `session.execution.started` |
+| `message.updated` (assistant 开始/完成) | `session.step.started` / `session.step.ended` / `session.step.failed` |
+| `message.part.delta` (`text` / `reasoning`) | `session.text.delta` / `session.reasoning.delta` |
+| `message.part.updated` (tool) | `session.tool.input.started` / `session.tool.called` / `session.tool.progress` / `session.tool.success` / `session.tool.failed` |
+| `message.updated` (TTFT 锚点) | `session.step.first-token`，缺失时由首个 delta 的 `created` 兜底 |
+| `session.status` / `session.idle` | `session.status` / `session.idle` (同时监听，幂等) |
+| `session.error` | `session.execution.failed` / `session.execution.interrupted` / `session.step.failed` |
+| `session.deleted` | `session.deleted` |
+| (新增) | `session.retry.scheduled` / `session.usage.updated` |
+
+### 已知差异与降级
+
+- `TOTAL_TK`：V2 优先取 `session.usage.updated` 的服务端会话累计输出与思考词元；`AVG_TPS` 仍按插件本地观测到的词元与生成时长折算。插件中途加载时 `TOTAL_TK` 可能包含加载前的历史用量，`AVG_TPS` 只统计加载后的生成时段
+- 折叠态迁移：V1 的 kv 键 `my-opencode-tps-tui1:sidebar:collapsed` 不会迁移到 V2 storage (文件名 `plugin.my-opencode-tps-tui1.sidebar.json`)；V2 首次启动按 `sidebarCollapsed` 或默认值，之后跨 TUI 重启保留
+- 折叠态跨实例同步：V2 storage 支持跨实例同步文件，但本插件组件实例的局部折叠态未订阅 store 变化；同进程内命令与点击会同步穿透到已挂载实例，重启后读取持久化值
+- prompt 行显示范围：V2 `prompt.footer.status` 在首页无会话 (`sessionID` 缺失) 时返回空，不显示占位指标
+- 中断语义：V2 `session.execution.interrupted` 的 `shutdown` 原因不标记错误，其余 `user` / `superseded` / `inactivity` 按错误文案结算
+- 侧边栏底部：V2 用 `replace: "sidebar.footer"` 接管整个槽位边界，与 V1 `single_winner` 语义一致，仍会顶掉内置底部脚注
+- 主题：V2 的强调色取 `hue.accent[500]`；V1 的 `accent` token 缺失时回落 `text`
+- 阶段 0 未在 V2 2.5.1 二进制逐项实测的契约，本次按 V2 2.6.6 类型声明与源码实现，记为假设：V2 TUI 直载源 `tui.tsx` (`V0-2`)、`@opentui/core` 0.9.18 renderer 方法 (`V0-6`)、`ctx.storage.store` 持久化与响应式行为 (`V0-7`)、V2 事件 `data` 字段与发出时序 (`V0-5`)；`@opentui` devDependencies 仍保持 0.5.8 未升级，真实 V2 冒烟需在后续阶段补测
+
+---
+
+## 九、更多文档
 
 | 文档 | 内容 |
 |---|---|
@@ -244,7 +305,7 @@ bun run probe       # 生成探针副本，插件「没反应」时用它定位
 
 ---
 
-## 九、致谢
+## 十、致谢
 
 本插件仿造以下两个参考项目重写，感谢两位作者的开源工作：
 

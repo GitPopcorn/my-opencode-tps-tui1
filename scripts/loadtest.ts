@@ -470,11 +470,427 @@ const idleFrame = spinnerNode.content;
 await new Promise((resolve) => setTimeout(resolve, 300));
 check("idle 后动画停止推进", spinnerNode.content, idleFrame);
 
+// ===== ===== ===== ===== [V1 清理] ===== ===== ===== =====
+
+// STEP 释放 V1 定时器与订阅，避免与 V2 节拍互相干扰
+if (dispose) dispose();
+dispose = null;
+
+// ===== ===== ===== ===== [V2 桩件] ===== ===== ===== =====
+
+// STEP 构造 V2 事件序列的合成时间表 (与 selftest 同口径，秒级精度由配置决定)
+const V2_TURNS = [
+	{ start: 0, ttft: 10000, wall: 500000, tokens: 9000 },
+	{ start: 600000, ttft: 9500, wall: 400000, tokens: 8890 },
+	{ start: 1100000, ttft: 10000, wall: 528000, tokens: 9000 },
+	{ start: 1800000, ttft: 8500, wall: 177000, tokens: 560 },
+];
+
+// VAR V2 桩件状态：事件订阅、槽位声明、keymap 层、持久化文件与 toast 记录
+const v2Handlers = new Map();
+const v2Claims = [];
+const v2Layers = [];
+const v2StorageFiles = new Map();
+const v2Toasts = [];
+let v2Renders = 0;
+let v2Dispose = null;
+let v2EventSeq = 0;
+const v2Theme = { text: { base: "text", muted: "muted" }, hue: { accent: { 500: "accent" } } };
+
+// STEP 重新加载 V2 插件：构造最小 Context 桩并调用 plugin.setup
+const loadV2 = async (options, keepStorage) => {
+	if (v2Dispose) {
+		await v2Dispose();
+		v2Dispose = null;
+	}
+	v2Handlers.clear();
+	v2Claims.length = 0;
+	v2Layers.length = 0;
+	v2Toasts.length = 0;
+	v2Renders = 0;
+	v2EventSeq = 0;
+	if (! keepStorage) v2StorageFiles.clear();
+
+	const ctx = {
+		options: options ?? {},
+		get theme() {
+			return v2Theme;
+			
+		},
+		renderer: { requestRender() { v2Renders = v2Renders + 1; } },
+		data: {
+			on(type, handler) {
+				const set = v2Handlers.get(type) ?? new Set();
+				set.add(handler);
+				v2Handlers.set(type, set);
+				return () => { set.delete(handler); };
+			},
+		},
+		ui: {
+			slot(claim) {
+				v2Claims.push(claim);
+				return () => {
+					const index = v2Claims.indexOf(claim);
+					if (index >= 0) v2Claims.splice(index, 1);
+				};
+			},
+			toast: { show(toastOptions) { v2Toasts.push(toastOptions); } },
+		},
+		keymap: {
+			layer(factory) {
+				v2Layers.push(factory());
+			},
+		},
+		storage: {
+			store(key, opts) {
+				// STEP 模拟宿主对 storage key 段的合法性校验与前缀拼接
+				if (! /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(key)) throw new Error("非法 storage key: " + key);
+				const fileKey = "plugin.my-opencode-tps-tui1." + key;
+				const source = v2StorageFiles.has(fileKey) ? v2StorageFiles.get(fileKey) : opts.initial;
+				const store = JSON.parse(JSON.stringify(source));
+				const update = (mutation) => {
+					const draft = JSON.parse(JSON.stringify(store));
+					mutation(draft);
+					for (const name of Object.keys(store)) delete store[name];
+					Object.assign(store, draft);
+					v2StorageFiles.set(fileKey, JSON.parse(JSON.stringify(draft)));
+					return Promise.resolve();
+				};
+				return [store, update];
+			},
+		},
+	};
+	const cleanup = await plugin.setup(ctx);
+	v2Dispose = typeof cleanup === "function" ? cleanup : null;
+	return ctx;
+};
+
+// STEP 投递 V2 事件到所有订阅者
+const emitV2 = (type, data, created, id) => {
+	const set = v2Handlers.get(type);
+	if (! set || set.size === 0) throw new Error("V2 未注册的事件: " + type);
+	v2EventSeq = v2EventSeq + 1;
+	const event = { id: id ?? ("v2e_" + v2EventSeq), type, created, data };
+	for (const handler of set) handler(event);
+	return event.id;
+};
+
+// STEP 查找槽位声明与命令
+const v2Claim = (kind, target) => v2Claims.find((claim) => claim[kind] === target);
+const v2Command = () => {
+	for (const layer of v2Layers) {
+		for (const command of layer.commands ?? []) {
+			if (command.id === "my-opencode-tps-tui1.sidebar.toggle") return command;
+		}
+	}
+	return undefined;
+};
+
+// STEP 渲染 V2 prompt 槽位并取单块 text 节点
+const renderV2Prompt = (sessionID) => {
+	const claim = v2Claim("append", "prompt.footer.status");
+	if (! claim) throw new Error("V2 未注册 prompt.footer.status 槽位");
+	const tree = claim.render({ sessionID, mode: "normal", showDetails: true });
+	if (tree === null || tree === undefined) return null;
+	const box = tree.props;
+	const text = box.children;
+	return { tree, box, text, read: () => text.content, fg: () => text.fg };
+};
+
+// STEP 渲染 V2 侧边栏槽位并返回节点树
+const renderV2Sidebar = (sessionID) => {
+	const claim = v2Claim("prepend", "sidebar.content") ?? v2Claim("replace", "sidebar.footer");
+	if (! claim) throw new Error("V2 未注册侧边栏槽位");
+	return claim.render({ sessionID });
+};
+
+// ===== ===== ===== ===== [V2 区段一：模块导出与默认加载] ===== ===== ===== =====
+
+console.log("--- V2 模块导出与默认加载 ---");
+check("模块切面键", Object.keys(plugin).sort().join(","), "id,setup,tui");
+check("V2 setup 是函数", typeof plugin.setup, "function");
+check("不同时声明 server 键", "server" in plugin, false);
+
+await loadV2(undefined, false);
+check("V2 订阅事件类型数", v2Handlers.size, 20);
+check(
+	"V2 关键事件均已订阅",
+	[
+		"session.execution.started",
+		"session.execution.succeeded",
+		"session.step.started",
+		"session.step.first-token",
+		"session.step.ended",
+		"session.text.delta",
+		"session.reasoning.delta",
+		"session.tool.called",
+		"session.usage.updated",
+		"session.status",
+		"session.idle",
+		"session.deleted",
+	].every((type) => v2Handlers.has(type)),
+	true,
+);
+check("V2 prompt.footer.status append 槽位", typeof v2Claim("append", "prompt.footer.status")?.render, "function");
+check("V2 sidebar.content prepend 槽位", typeof v2Claim("prepend", "sidebar.content")?.render, "function");
+check("V2 默认不接管 sidebar.footer", v2Claim("replace", "sidebar.footer"), undefined);
+
+const v2Cmd = v2Command();
+check("V2 keymap 命令存在", typeof v2Cmd?.run, "function");
+check(
+	"V2 keymap 命令字段",
+	[v2Cmd?.id, v2Cmd?.group, v2Cmd?.palette, v2Cmd?.bind].join("|"),
+	"my-opencode-tps-tui1.sidebar.toggle|Plugin|true|ctrl+shift+m",
+);
+check("V2 keymap 带 description", typeof v2Cmd?.description, "string");
+check("V2 首页无 sessionID 返回空", renderV2Prompt(undefined), null);
+
+const v2Prompt = renderV2Prompt("ses_v2");
+check("V2 单块渲染 (children 是单个 text)", Array.isArray(v2Prompt.box.children), false);
+check("V2 空会话全字段占位", v2Prompt.read(), "TPS 0 | AVG_TPS 0 | TOKEN 0 | TOTAL_TK 0 | TTFT 0 | AVG_TTFT 0 | DUR 0 | TOTAL_DUR 0 | STS -");
+check("V2 静止回落 muted", v2Prompt.fg(), "muted");
+
+// ===== ===== ===== ===== [V2 区段二：事件回放] ===== ===== ===== =====
+
+console.log("--- V2 事件回放四轮 ---");
+let v2UsageCumulative = 0;
+for (const turn of V2_TURNS) {
+	const id = "msgv2_" + turn.start;
+	emitV2("session.execution.started", { sessionID: "ses_v2" }, turn.start, "exec_" + turn.start);
+	emitV2(
+		"session.step.started",
+		{ sessionID: "ses_v2", assistantMessageID: id, agent: "build", model: { providerID: "p", modelID: "m" }, started: turn.start },
+		turn.start,
+	);
+	emitV2("session.step.first-token", { sessionID: "ses_v2", assistantMessageID: id }, turn.start + turn.ttft);
+	emitV2("session.text.delta", { sessionID: "ses_v2", assistantMessageID: id, ordinal: 0, delta: "x".repeat(200) }, turn.start + turn.ttft);
+	emitV2(
+		"session.step.ended",
+		{
+			sessionID: "ses_v2",
+			assistantMessageID: id,
+			finish: "stop",
+			rawFinish: "stop",
+			cost: 0,
+			tokens: { input: 1, output: turn.tokens, reasoning: 0, cache: { read: 0, write: 0 } },
+		},
+		turn.start + turn.wall,
+	);
+	v2UsageCumulative = v2UsageCumulative + turn.tokens;
+	emitV2(
+		"session.usage.updated",
+		{ sessionID: "ses_v2", cost: 0, tokens: { input: 1, output: v2UsageCumulative, reasoning: 0, cache: { read: 0, write: 0 } } },
+		turn.start + turn.wall + 1,
+	);
+	emitV2("session.execution.succeeded", { sessionID: "ses_v2" }, turn.start + turn.wall + 2);
+}
+
+console.log("V2 渲染结果  :", v2Prompt.read());
+check(
+	"V2 idle 后整行",
+	v2Prompt.read(),
+	"TPS 3.32 | AVG_TPS 17.5 | TOKEN 560 | TOTAL_TK 27.45k | TTFT 9s | AVG_TTFT 10s | DUR 2m57s | TOTAL_DUR 26m45s | STS Ready",
+);
+check("V2 idle 后颜色 muted", v2Prompt.fg(), "muted");
+
+// STEP 幂等：重复 step.ended 与重复 execution.started 均不得改变读数
+emitV2(
+	"session.step.ended",
+	{
+		sessionID: "ses_v2",
+		assistantMessageID: "msgv2_1800000",
+		finish: "stop",
+		cost: 0,
+		tokens: { input: 1, output: 560, reasoning: 0, cache: { read: 0, write: 0 } },
+	},
+	1800000 + 177000,
+);
+emitV2("session.execution.started", { sessionID: "ses_v2" }, 999999, "exec_1800000");
+check("V2 重复事件不重复计数", v2Prompt.read().includes("TOTAL_TK 27.45k") && v2Prompt.read().includes("TOKEN 560"), true);
+
+// ===== ===== ===== ===== [V2 区段三：状态机与错误] ===== ===== ===== =====
+
+console.log("--- V2 状态机与错误 ---");
+const v2RetryPrompt = renderV2Prompt("ses_v2_retry");
+emitV2("session.execution.started", { sessionID: "ses_v2_retry" }, 0);
+emitV2(
+	"session.step.started",
+	{ sessionID: "ses_v2_retry", assistantMessageID: "m_retry", started: 0 },
+	0,
+);
+emitV2(
+	"session.retry.scheduled",
+	{ sessionID: "ses_v2_retry", assistantMessageID: "m_retry", attempt: 3, at: 100, error: { type: "x", message: "y" } },
+	100,
+);
+check("V2 retry 文案", v2RetryPrompt.read().includes("STS Retrying #3..."), true);
+emitV2("session.execution.interrupted", { sessionID: "ses_v2_retry", reason: "user" }, 200);
+check("V2 中断后错误文案", v2RetryPrompt.read().includes("STS Error"), true);
+
+const v2ErrPrompt = renderV2Prompt("ses_v2_err");
+emitV2("session.execution.started", { sessionID: "ses_v2_err" }, 0);
+emitV2("session.step.started", { sessionID: "ses_v2_err", assistantMessageID: "m_err", started: 0 }, 0);
+emitV2("session.step.first-token", { sessionID: "ses_v2_err", assistantMessageID: "m_err" }, 100);
+emitV2(
+	"session.step.failed",
+	{
+		sessionID: "ses_v2_err",
+		assistantMessageID: "m_err",
+		error: { type: "x", message: "bad" },
+		tokens: { input: 1, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+	},
+	400,
+);
+emitV2("session.execution.failed", { sessionID: "ses_v2_err", error: { type: "x", message: "bad" } }, 500);
+check("V2 step.failed 后 STS Error", v2ErrPrompt.read().includes("STS Error"), true);
+check("V2 step.failed 后 TOKEN 保留", v2ErrPrompt.read().includes("TOKEN 100"), true);
+check("V2 错误后颜色 muted", v2ErrPrompt.fg(), "muted");
+
+const v2StatusPrompt = renderV2Prompt("ses_v2_status");
+emitV2("session.execution.started", { sessionID: "ses_v2_status" }, 0);
+emitV2("session.step.started", { sessionID: "ses_v2_status", assistantMessageID: "m_idle", started: 0 }, 0);
+emitV2("session.text.delta", { sessionID: "ses_v2_status", assistantMessageID: "m_idle", delta: "hello" }, 100);
+emitV2("session.status", { sessionID: "ses_v2_status", status: { type: "busy" } }, 200);
+check("V2 busy 文案 Waiting...", v2StatusPrompt.read().includes("STS Waiting..."), true);
+check("V2 busy 高亮为 text", v2StatusPrompt.fg(), "text");
+emitV2("session.status", { sessionID: "ses_v2_status", status: { type: "idle" } }, 300);
+check("V2 session.status idle 转 Ready", v2StatusPrompt.read().includes("STS Ready"), true);
+check("V2 session.status idle 颜色 muted", v2StatusPrompt.fg(), "muted");
+
+const v2DelPrompt = renderV2Prompt("ses_v2_del");
+emitV2("session.execution.started", { sessionID: "ses_v2_del" }, 0);
+emitV2("session.deleted", { sessionID: "ses_v2_del" }, 10);
+check("V2 删除后回落占位行", v2DelPrompt.read(), "TPS 0 | AVG_TPS 0 | TOKEN 0 | TOTAL_TK 0 | TTFT 0 | AVG_TTFT 0 | DUR 0 | TOTAL_DUR 0 | STS -");
+check("V2 删除后颜色 muted", v2DelPrompt.fg(), "muted");
+
+// ===== ===== ===== ===== [V2 区段四：侧边栏、存储与命令] ===== ===== ===== =====
+
+console.log("--- V2 侧边栏：槽位与首帧 ---");
+await loadV2({ locations: ["sidebar"] }, false);
+check("V2 仅 sidebar 时无 prompt 槽位", v2Claim("append", "prompt.footer.status"), undefined);
+check("V2 sidebar.content prepend 已注册", typeof v2Claim("prepend", "sidebar.content")?.render, "function");
+const v2SideTree = renderV2Sidebar("ses_v2_side");
+const v2SideRoot = v2SideTree.props;
+const v2SideTitle = v2SideRoot.children[0];
+const v2SideRows = v2SideRoot.children.slice(1);
+const v2SideLeft = v2SideTitle.props.children[0];
+const v2SideArrow = v2SideLeft.props.children[0];
+const v2SideTitleText = v2SideLeft.props.children[1];
+const v2SideSpinner = v2SideTitle.props.children[1];
+check("V2 侧边栏首帧字段行数", v2SideRows.length, 9);
+check("V2 侧边栏首帧箭头展开", v2SideArrow.content, "▼");
+check("V2 侧边栏标题文本", v2SideTitleText.content, "METRICS");
+check("V2 侧边栏标题颜色 text", v2SideTitleText.fg, "text");
+check("V2 侧边栏 label 颜色 muted", v2SideRows[0].props.children[0].fg, "muted");
+check("V2 侧边栏 value 颜色 muted", v2SideRows[0].props.children[1].fg, "muted");
+check("V2 spinner 用 hue.accent[500]", v2SideSpinner.fg, "accent");
+check("V2 spinner 初始隐藏", v2SideSpinner.visible, false);
+
+// STEP 点击标题行折叠：store 同步写入
+v2SideTitle.props.onMouseDown();
+check("V2 折叠后字段行不可见", v2SideRows.every((row) => row.visible === false), true);
+check("V2 折叠后箭头", v2SideArrow.content, "▶");
+check("V2 折叠后 store 写入 true", v2StorageFiles.get("plugin.my-opencode-tps-tui1.sidebar").collapsed, true);
+
+// STEP 命令展开：store 同步写入 false
+await v2Command().run();
+check("V2 命令展开后字段行可见", v2SideRows.every((row) => row.visible !== false), true);
+check("V2 命令展开后箭头", v2SideArrow.content, "▼");
+check("V2 命令展开后 store 写入 false", v2StorageFiles.get("plugin.my-opencode-tps-tui1.sidebar").collapsed, false);
+
+// STEP 持久化跨重启：先折叠，再用保留 storage 的新 Context 重新 setup
+await v2Command().run();
+check("V2 重启前 store 为 true", v2StorageFiles.get("plugin.my-opencode-tps-tui1.sidebar").collapsed, true);
+await loadV2({ locations: ["sidebar"] }, true);
+const v2RestartTree = renderV2Sidebar("ses_v2_restart");
+const v2RestartTitle = v2RestartTree.props.children[0];
+const v2RestartRows = v2RestartTree.props.children.slice(1);
+const v2RestartArrow = v2RestartTitle.props.children[0].props.children[0];
+check("V2 重启后保留折叠态", v2RestartArrow.content, "▶");
+check("V2 重启后字段行隐藏", v2RestartRows.every((row) => row.visible === false), true);
+await v2Command().run();
+check("V2 重启后命令可展开", v2RestartArrow.content, "▼");
+
+console.log("--- V2 侧边栏：配置初值与 footer ---");
+await loadV2({ locations: ["sidebar"], sidebarCollapsed: true }, false);
+const v2CfgTree = renderV2Sidebar("ses_v2_cfg");
+const v2CfgTitle = v2CfgTree.props.children[0];
+const v2CfgRows = v2CfgTree.props.children.slice(1);
+const v2CfgArrow = v2CfgTitle.props.children[0].props.children[0];
+check("V2 sidebarCollapsed 初值折叠", v2CfgArrow.content, "▶");
+check("V2 sidebarCollapsed 初值隐藏字段行", v2CfgRows.every((row) => row.visible === false), true);
+
+await loadV2({ locations: ["sidebar"], sidebarSlot: "footer" }, false);
+check("V2 footer 时接管 sidebar.footer", typeof v2Claim("replace", "sidebar.footer")?.render, "function");
+check("V2 footer 时无 sidebar.content 槽位", v2Claim("prepend", "sidebar.content"), undefined);
+const v2FooterTree = renderV2Sidebar("ses_v2_footer");
+check("V2 footer 槽位渲染字段行数", v2FooterTree.props.children.slice(1).length, 9);
+
+await loadV2({ locations: ["prompt"] }, false);
+check("V2 仅 prompt 时无侧边栏槽位", v2Claim("prepend", "sidebar.content"), undefined);
+check("V2 仅 prompt 时 prompt 槽位仍在", typeof v2Claim("append", "prompt.footer.status")?.render, "function");
+
+// ===== ===== ===== ===== [V2 区段五：动画与 toast] ===== ===== ===== =====
+
+console.log("--- V2 侧边栏活动动画 ---");
+await loadV2({ locations: ["sidebar"] }, false);
+const v2SpinTree = renderV2Sidebar("ses_v2_spin");
+const v2SpinTitle = v2SpinTree.props.children[0];
+const v2SpinSpinner = v2SpinTitle.props.children[1];
+check("V2 busy 前 spinner 隐藏", v2SpinSpinner.visible, false);
+emitV2("session.execution.started", { sessionID: "ses_v2_spin" }, Date.now());
+check("V2 busy 后 spinner 可见", v2SpinSpinner.visible, true);
+check("V2 busy 后 spinner 有帧内容", SPINNER_FRAMES.includes(v2SpinSpinner.content), true);
+const v2RendersBeforeSpin = v2Renders;
+await new Promise((resolve) => setTimeout(resolve, 250));
+check("V2 动画跳帧请求重绘", v2Renders > v2RendersBeforeSpin, true);
+emitV2("session.execution.succeeded", { sessionID: "ses_v2_spin" }, Date.now());
+check("V2 idle 后 spinner 隐藏", v2SpinSpinner.visible, false);
+
+console.log("--- V2 toastOnComplete ---");
+await loadV2({ locations: ["prompt"], toastOnComplete: true }, false);
+renderV2Prompt("ses_v2_toast");
+emitV2("session.execution.started", { sessionID: "ses_v2_toast" }, 0);
+emitV2("session.step.started", { sessionID: "ses_v2_toast", assistantMessageID: "m_toast", started: 0 }, 0);
+emitV2(
+	"session.step.ended",
+	{
+		sessionID: "ses_v2_toast",
+		assistantMessageID: "m_toast",
+		finish: "stop",
+		tokens: { input: 1, output: 560, reasoning: 0, cache: { read: 0, write: 0 } },
+	},
+	1000,
+);
+check("V2 toast 数量", v2Toasts.length, 1);
+check("V2 toast 文案含 TOKEN 560", v2Toasts[0].message.includes("TOKEN 560"), true);
+check("V2 toast variant", v2Toasts[0].variant, "info");
+check("V2 toast duration", v2Toasts[0].duration, 5000);
+
+// ===== ===== ===== ===== [V2 区段六：cleanup] ===== ===== ===== =====
+
+console.log("--- V2 cleanup ---");
+await loadV2({ locations: ["sidebar"] }, false);
+const v2CleanTree = renderV2Sidebar("ses_v2_clean");
+const v2CleanTitle = v2CleanTree.props.children[0];
+const v2CleanSpinner = v2CleanTitle.props.children[1];
+emitV2("session.execution.started", { sessionID: "ses_v2_clean" }, Date.now());
+await new Promise((resolve) => setTimeout(resolve, 350));
+const v2CleanFrame = v2CleanSpinner.content;
+check("V2 cleanup 前动画在推进", SPINNER_FRAMES.includes(v2CleanFrame), true);
+if (v2Dispose) await v2Dispose();
+v2Dispose = null;
+let v2HandlersAfter = 0;
+for (const set of v2Handlers.values()) v2HandlersAfter = v2HandlersAfter + set.size;
+check("V2 cleanup 解绑全部事件", v2HandlersAfter, 0);
+check("V2 cleanup 移除槽位声明", v2Claims.length, 0);
+await new Promise((resolve) => setTimeout(resolve, 350));
+check("V2 cleanup 后动画停止推进", v2CleanSpinner.content, v2CleanFrame);
+
 // ===== ===== ===== ===== [结果汇总] ===== ===== ===== =====
 
-// STEP 触发清理并输出失败总数
+// STEP 输出失败总数
 
-if (dispose) dispose();
 console.log("");
 console.log("共 " + failures + " 项失败");
 process.exit(failures === 0 ? 0 : 1);

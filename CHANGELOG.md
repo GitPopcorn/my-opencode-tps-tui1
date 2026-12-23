@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- 新增 OpenCode V2 双兼容入口：默认导出同时挂 V1 的 `tui` 与 V2 的 `setup`，V2 侧按 `setup(ctx)` 返回 cleanup
+- 新增 `src/v2.ts` V2 事件适配层：把 `session.execution.*`、`session.step.*`、`session.text.delta`、`session.reasoning.delta`、`session.tool.*`、`session.usage.updated`、`session.status`、`session.idle`、`session.retry.scheduled`、`session.deleted` 折算为指标引擎更新；`session.step.first-token` 显式锚定 TTFT，`session.usage.updated` 作为 `TOTAL_TK` 的权威会话累计
+- V2 槽位接线：`prompt.footer.status` 追加、`sidebar.content` 前置、`sidebar.footer` 以 `replace` 接管；V2 keymap 层改为命名命令对象；折叠态改用 `ctx.storage.store("sidebar", { collapsed })` 持久化；主题改为 `ctx.theme` 嵌套 token 映射
+- `scripts/selftest.ts` 新增 V2 事件适配用例，`scripts/loadtest.ts` 新增 V2 Context 桩与事件驱动、槽位、keymap、storage、主题、cleanup 用例
+- `scripts/check-deps.ts` 新增断言：TUI-only 包不得声明 `exports["."]`、`engines.opencode` 不得写 `>=2`、入口必须含 V2 `setup`
+
+### Changed
+
+- `package.json` 移除 `exports["."]`，仅保留 `./tui` 与 `./package.json`，避免 V2 server 入口回退把 TUI 文件当 server 模块加载
+- `tui.tsx` 组件层去除对 `TuiPluginApi` 的直接依赖：主题色与渲染请求改为 host-agnostic 的取值函数，V1 行为保持不变
+- README 新增 V2 注册方式、接线对照、事件映射与已知差异/降级说明；`scripts/probe.ts` 探针包 exports 同步移除 `"."`
+
 ## [1.2.0] - 2026-10-15
 
 ### Added

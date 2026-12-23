@@ -13,6 +13,11 @@
  * </br>规则三 入口必须是原始 .tsx，不能是预编译产物：
  * 宿主的 Solid 转换插件只跳过路径含 node_modules 的文件；本插件经 junction 加载时
  * 真实路径在 node_modules 之外，压缩过的 .js 会被转换器处理并直接崩掉
+ * </br>规则四 V2 TUI-only 包不得声明 exports["."]：
+ * V2 server 入口解析找不到 "./server" 时回退到 "."，若 "." 指向 TUI 文件且本包出现在
+ * server 插件清单中，会把 TUI 文件当 server 模块加载并报错
+ * </br>规则五 engines.opencode 不得写成 >=2：
+ * V1 的兼容门按 semver 校验 engines.opencode，写 >=2 会永久拒载 V1 且对 V2 无作用
  * </br>运行：bun run check-deps
  * @author DeepSeek_V4_Flash
  * @date 2026-09-11
@@ -78,6 +83,30 @@ for (const relative of POISON) {
 const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const entry = manifest.exports?.["./tui"];
 
+// STEP 校验 V2 TUI-only 包的 exports 不含 "." (规则四)
+
+if (manifest.exports?.["."] !== undefined) {
+	failed = failed + 1;
+	console.log('[FAIL ] package.json 声明了 exports["."] —— V2 server 入口回退会误加载 TUI 文件，必须移除');
+	
+} else {
+	console.log('[PASS ] exports["."] 已移除');
+	
+}
+
+// STEP 校验 engines.opencode 不含 >=2 (规则五)
+
+const engine = manifest.engines?.opencode;
+
+if (typeof engine === "string" && (/^\s*>=\s*2/).test(engine)) {
+	failed = failed + 1;
+	console.log(`[FAIL ] engines.opencode 为 ${engine} —— 会永久拒载 V1 且对 V2 无作用，必须保持 >=1.18 或现状`);
+	
+} else {
+	console.log(`[PASS ] engines.opencode 不排斥 V1：${typeof engine === "string" ? engine : "未声明"}`);
+	
+}
+
 if (typeof entry !== "string") {
 	// SUBSTEP 声明缺失或不是字符串，直接计失败
 	failed = failed + 1;
@@ -111,6 +140,16 @@ if (typeof entry !== "string") {
 			
 		} else {
 			console.log(`[PASS ] ${entry} 无裸 solid-js 导入`);
+			
+		}
+		
+		// PART 检查 V2 setup 入口存在，避免双兼容导出缺失
+		if (! /const\s+setup\s*:\s*V2TuiSetup/.test(stripComments(text))) {
+			failed = failed + 1;
+			console.log(`[FAIL ] ${entry} 缺少 V2 setup 入口 (const setup: V2TuiSetup)`);
+			
+		} else {
+			console.log("[PASS ] 入口含 V2 setup 入口");
 			
 		}
 		

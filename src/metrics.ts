@@ -106,6 +106,8 @@ export type SessionMetrics = {
 	retryAttempt?: number;
 	errored: boolean;
 	seen: boolean;
+	/** VAR V2 会话累计输出词元 (usage.output + usage.reasoning)，由 session.usage.updated 权威写入 */
+	usageTokens?: number;
 };
 
 /** VAR 全局指标状态：以会话 ID 为键的容器 */
@@ -533,6 +535,61 @@ export function noteTextDelta(state: MetricsState, sessionID: string, messageID:
 }
 
 /**
+ * 记录首字时刻：锚定 firstTextAt 与本轮 TTFT，幂等
+ * </br>V2 的 session.step.first-token 显式给出首字事件，比首个 delta 更贴近真实 TTFT；
+ * 若该事件缺席，noteTextDelta 的首个增量仍会兜底锚定。
+ * @param {MetricsState} state 全局状态
+ * @param {string} sessionID 会话 ID
+ * @param {string} messageID 消息 ID
+ * @param {number} at 首字观测时间
+ * @return {void} 无返回值
+ * @author DeepSeek-V4.1-Flash
+ * @date 2026-12-23
+ * @note note
+ */
+export function noteFirstToken(state: MetricsState, sessionID: string, messageID: string, at: number): void {
+	const session = getSession(state, sessionID);
+	const timing = session.timing[messageID];
+	
+	// BRANCH 未登记的消息无从锚定，保持幂等等待 started 事件
+	if (timing === undefined) return;
+	
+	// BRANCH 已有首字时刻则重复事件不再改写
+	if (! (timing.firstTextAt === undefined)) return;
+	
+	// STEP 记录首字时间并派生 TTFT
+	timing.firstTextAt = at;
+	if (session.turn.ttftMs === undefined) {
+		session.turn.ttftMs = Math.max(timing.firstTextAt - timing.requestStartAt, 0);
+	}
+	
+}
+
+/**
+ * 记录 V2 权威会话累计词元：覆盖 TOTAL_TK 的展示口径
+ * </br>V2 的 session.usage.updated 携带服务端投影的会话累计用量 (含输出与思考词元)，
+ * 作为 TOTAL_TK 的权威来源；AVG_TPS 仍按本地观测到的生成时长折算，不受历史累计影响。
+ * @param {MetricsState} state 全局状态
+ * @param {string} sessionID 会话 ID
+ * @param {object} tokens V2 TokenUsageInfo，读取 output / reasoning 两项
+ * @return {void} 无返回值
+ * @author DeepSeek-V4.1-Flash
+ * @date 2026-12-23
+ * @note note
+ */
+export function noteUsage(
+	state: MetricsState,
+	sessionID: string,
+	tokens: { output?: number; reasoning?: number },
+): void {
+	const session = getSession(state, sessionID);
+	const output = typeof tokens.output === "number" && Number.isFinite(tokens.output) ? tokens.output : 0;
+	const reasoning = typeof tokens.reasoning === "number" && Number.isFinite(tokens.reasoning) ? tokens.reasoning : 0;
+	session.usageTokens = output + reasoning;
+	
+}
+
+/**
  * 记录工具边界
  * </br>工具执行期间不会有流式增量，留着旧窗口会把停顿算成低 TPS，因此直接丢弃
  * @param {MetricsState} state 全局状态
@@ -732,8 +789,9 @@ export function buildReadout(state: MetricsState, sessionID: string, now: number
 	// PART 峰值只升不降，防止流式估算回落
 	session.turn.peakTokens = Math.max(session.turn.peakTokens, session.turn.tokens + inflight);
 	
-	// PART 汇总累计值与本轮值
-	const totalTokens = session.committed.tokens + session.turn.peakTokens;
+	// PART 汇总累计值与本轮值：TOTAL_TK 优先取 V2 权威会话累计，AVG_TPS 仍用本地观测到的追踪值
+	const trackedTotal = session.committed.tokens + session.turn.peakTokens;
+	const totalTokens = (session.usageTokens === undefined) ? trackedTotal : session.usageTokens;
 	const totalActiveMs = session.committed.activeMs + session.turn.activeMs;
 	const turnActiveMs = session.turn.activeMs;
 	const turnTokens = session.turn.peakTokens;
@@ -747,8 +805,8 @@ export function buildReadout(state: MetricsState, sessionID: string, now: number
 	let tps = live;
 	if (tps === undefined && turnActiveMs > 0 && turnTokens > 0) tps = turnTokens / (turnActiveMs / 1000);
 	
-	// STEP AVG_TPS：累计输出词元 / 累计生成时长
-	const avgTps = totalActiveMs > 0 && totalTokens > 0 ? totalTokens / (totalActiveMs / 1000) : undefined;
+	// STEP AVG_TPS：本地观测到的累计输出词元 / 累计生成时长
+	const avgTps = totalActiveMs > 0 && trackedTotal > 0 ? trackedTotal / (totalActiveMs / 1000) : undefined;
 	
 	// STEP AVG_TTFT：各轮 TTFT 的算术平均 (含进行中轮的当前 TTFT)
 	const currentTtft = session.turn.ttftMs;

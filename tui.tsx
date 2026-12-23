@@ -20,6 +20,9 @@
  *     <li>三档刷新 (live / count / clock) 共用基准节拍，字段各自到期才取值，空转节拍不产生渲染开销</li>
  *     <li>动画图标另有独立的 100ms 帧节拍，与 250ms 指标节拍互不干扰；没有活动实例时整拍跳过</li>
  *     <li>折叠态持久化到 api.kv，命令面板提供切换命令并带默认键位</li>
+ *     <li>V2 兼容：同一默认导出同时挂 V1 的 <code>tui</code> 与 V2 的 <code>setup</code>；
+ *     V2 侧复用四个纯逻辑模块，事件经 <code>src/v2.ts</code> 适配到 metrics，
+ *     槽位、keymap、storage、theme 与 cleanup 按 V2 Context 重接</li>
  * </ul>
  * </br>WARN 本插件全程采用命令式渲染，不使用 Solid 响应式原语
  * （createSignal / createMemo / Show / For 一律不写）：
@@ -66,6 +69,7 @@ import {
 	type Readout,
 } from "./src/metrics.js"
 import { composeLine, displayValue, displayWidth, fieldValue } from "./src/render.js"
+import { applyV2Event, V2_EVENT_TYPES, type V2Event } from "./src/v2.js"
 
 // ===== ===== ===== ===== [常量与类型] ===== ===== ===== =====
 
@@ -123,6 +127,105 @@ type BoxNode = {
 
 /** VAR 主题色令牌：宿主主题返回 RGBA 对象，fg 属性同样接受它 */
 type ColorToken = string | object
+
+/** VAR 组件层使用的三个主题色令牌：V1 扁平 token 与 V2 嵌套 token 各自映射到同一形态 */
+type ThemeColors = {
+	text: ColorToken
+	muted: ColorToken
+	accent: ColorToken
+}
+
+/** VAR V2 ResolvedTheme 的最小形态，只取本插件用到的 token */
+type V2Theme = {
+	readonly text: {
+		readonly base: ColorToken
+		readonly muted: ColorToken
+	}
+	readonly hue: {
+		readonly accent: Readonly<Record<number, ColorToken | undefined>>
+	}
+}
+
+/** VAR V2 prompt.footer.status 槽位入参，sessionID 在首页无会话时为 undefined */
+type V2PromptFooterInput = {
+	readonly sessionID?: string
+	readonly mode?: string
+	readonly showDetails?: boolean
+}
+
+/** VAR V2 侧边栏槽位入参 */
+type V2SidebarInput = {
+	readonly sessionID: string
+}
+
+/** VAR V2 槽位声明：五种 placement 之一加 react render 回调 (本插件只用 three 项) */
+type V2SlotClaim =
+	| {
+		readonly append: "prompt.footer.status"
+		readonly prepend?: never
+		readonly replace?: never
+		readonly render: (input: V2PromptFooterInput) => unknown
+	}
+	| {
+		readonly prepend: "sidebar.content"
+		readonly append?: never
+		readonly replace?: never
+		readonly render: (input: V2SidebarInput) => unknown
+	}
+	| {
+		readonly replace: "sidebar.footer"
+		readonly prepend?: never
+		readonly append?: never
+		readonly render: (input: V2SidebarInput) => unknown
+	}
+	
+/** VAR V2 keymap 命令：字段名对齐 V2 KeymapCommand */
+type V2KeymapCommand = {
+	readonly id: string
+	readonly title?: string
+	readonly description?: string
+	readonly group?: string
+	readonly palette?: true
+	readonly bind?: false | string
+	readonly run: () => void | Promise<void>
+}
+
+/** VAR V2 keymap 层，只声明 commands 字段 */
+type V2KeymapLayer = {
+	readonly commands: readonly V2KeymapCommand[]
+}
+
+/** VAR V2 storage.store 的返回值：响应式 Store 初值与异步 update */
+type V2StoreHandle<Value extends object> = readonly [
+	Value,
+	(mutation: (draft: Value) => void) => Promise<void> | void,
+]
+
+/** VAR V2 TUI Context 的最小形态，仅声明本插件真正接线的域 */
+type V2Context = {
+	readonly options?: Readonly<Record<string, unknown>>
+	readonly renderer: { requestRender(): void }
+	readonly theme: V2Theme
+	readonly data: {
+		on(type: string, handler: (event: V2Event) => void): () => void
+	}
+	readonly ui: {
+		slot(claim: V2SlotClaim): () => void
+		toast: { show(options: { message: string; variant?: string; duration?: number }): void }
+	}
+	readonly keymap: {
+		layer(factory: () => V2KeymapLayer): void
+	}
+	readonly storage: {
+		store<Value extends object>(key: string, options: { initial: Value }): V2StoreHandle<Value>
+	}
+}
+
+/** VAR V2 setup 返回的清理函数 */
+type V2Cleanup = () => void
+
+/** VAR V2 TUI 入口的 setup 函数类型 */
+type V2TuiSetup = (ctx: V2Context) => Promise<V2Cleanup | void> | V2Cleanup | void
 
 /** VAR 单字段的采样缓存：所属档位到期才重新取值，未到期沿用旧值 */
 type FieldSlot = {
@@ -211,15 +314,69 @@ function isAliveProbe(probe: (() => boolean) | undefined): boolean {
  * @date 2026-09-11
  * @note note
  */
-function colorFor(readout: Readout | undefined, config: ResolvedConfig, api: TuiPluginApi): ColorToken {
-	// STEP 取当前主题
-	const theme = api.theme.current
+// ===== ===== ===== ===== [主题适配] ===== ===== ===== =====
+
+/**
+ * 把 V1 扁平主题 token 折算成组件层 ThemeColors
+ * </br>V1 的 accent token 类型未声明，缺失时回落为正常文本色，与旧行为一致
+ * @param {TuiPluginApi} api V1 插件 API
+ * @return {ThemeColors} colors 组件层使用的三种主题色
+ * @author DeepSeek-V4.1-Flash
+ * @date 2026-12-23
+ * @note note
+ */
+function colorsFromV1(api: TuiPluginApi): ThemeColors {
+	const theme = api.theme.current;
+	const accent = (theme as { accent?: ColorToken }).accent;
+	return {
+		text: theme.text,
+		muted: theme.textMuted,
+		accent: accent === undefined ? theme.text : accent,
+	};
 	
+}
+
+/**
+ * 把 V2 嵌套主题 token 折算成组件层 ThemeColors
+ * </br>映射依据方案 §4.4：text→text.base、textMuted→text.muted、accent→hue.accent[500]
+ * @param {V2Theme} theme V2 ResolvedTheme 子集
+ * @return {ThemeColors} colors 组件层使用的三种主题色
+ * @author DeepSeek-V4.1-Flash
+ * @date 2026-12-23
+ * @note note
+ */
+function colorsFromV2(theme: V2Theme): ThemeColors {
+	const accent = theme.hue.accent[500];
+	return {
+		text: theme.text.base,
+		muted: theme.text.muted,
+		accent: accent === undefined ? theme.text.base : accent,
+	};
+	
+}
+
+// ===== ===== ===== ===== [组件] ===== ===== ===== =====
+
+/**
+ * 决定 prompt 单行颜色
+ * </br>colorize 开启时：会话忙 (有活动) 整行高亮为主题强调色，静止回落弱化色；
+ * 关闭时恒为弱化色。
+ * </br>注意：本函数只供 StatusRow 使用。侧边栏区块遵循 Agents 设计，字段标签与数值一律
+ * <code>theme.muted</code>，不受 colorize 影响；只有标题行用 <code>theme.text</code>。
+ * @param {Readout | undefined} readout 读数，尚未产生时视为静止
+ * @param {ResolvedConfig} config 配置
+ * @param {ThemeColors} theme 组件层主题色
+ * @return {ColorToken} color 颜色令牌
+ * @author DeepSeek_V4_Flash
+ * @date 2026-09-11
+ * @note note
+ */
+function colorFor(readout: Readout | undefined, config: ResolvedConfig, theme: ThemeColors): ColorToken {
 	// BRANCH 关闭着色时恒为弱化色
-	if (! config.colorize) return theme.textMuted
+	if (! config.colorize) return theme.muted;
 	
 	// BRANCH 有活动 (busy) 整行高亮，静止回落灰色
-	return readout !== undefined && readout.active ? theme.text : theme.textMuted;
+	return readout !== undefined && readout.active ? theme.text : theme.muted;
 	
 }
 
@@ -242,7 +399,8 @@ function colorFor(readout: Readout | undefined, config: ResolvedConfig, api: Tui
  * @note note
  */
 function StatusRow(props: {
-	api: TuiPluginApi
+	theme: () => ThemeColors
+	requestRender: () => void
 	sessionID: string
 	state: MetricsState
 	config: ResolvedConfig
@@ -293,15 +451,15 @@ function StatusRow(props: {
 		}
 		
 		// SUBSTEP 颜色变化才写节点
-		const color = colorFor(readout, props.config, props.api)
+		const color = colorFor(readout, props.config, props.theme());
 		if (color !== lastColor) {
-			lastColor = color
-			node.fg = color
-			dirty = true
+			lastColor = color;
+			node.fg = color;
+			dirty = true;
 		}
 		
 		// STEP 内容真的变化才请求重绘，空转节拍不产生任何渲染开销
-		if (dirty) props.api.renderer.requestRender()
+		if (dirty) props.requestRender();
 		
 	}
 	
@@ -320,7 +478,7 @@ function StatusRow(props: {
 	return (
 		<box flexDirection="row" flexShrink={0}>
 			<text
-				fg={props.api.theme.current.textMuted}
+				fg={props.theme().muted}
 				ref={(ref: TextNode) => {
 					node = ref
 					// STEP 首帧全字段强制采样
@@ -361,7 +519,10 @@ function StatusRow(props: {
  * @note note
  */
 function SidebarSection(props: {
-	api: TuiPluginApi
+	theme: () => ThemeColors
+	requestRender: () => void
+	readCollapsed: (fallback: boolean) => boolean
+	writeCollapsed: (value: boolean) => void
 	sessionID: string
 	state: MetricsState
 	config: ResolvedConfig
@@ -391,10 +552,10 @@ function SidebarSection(props: {
 		
 	}
 	
-	// SUBSTEP 初始化折叠态：优先取已持久化的 kv 值，它代表用户上次留下的状态；
-	// kv 未命中时才用 config.sidebarCollapsed 这个显式配置兜底
+	// SUBSTEP 初始化折叠态：优先取已持久化的存储值，它代表用户上次留下的状态；
+	// 存储未命中时才用 config.sidebarCollapsed 这个显式配置兜底
 	if (sidebarCollapsedGlobal === undefined) {
-		sidebarCollapsedGlobal = props.api.kv.get<boolean>(KV_KEY, props.config.sidebarCollapsed)
+		sidebarCollapsedGlobal = props.readCollapsed(props.config.sidebarCollapsed);
 	}
 	let collapsed = sidebarCollapsedGlobal
 	
@@ -404,8 +565,8 @@ function SidebarSection(props: {
 		collapsed = value
 		sidebarCollapsedGlobal = value
 		
-		// STEP 持久化到全局 kv
-		props.api.kv.set(KV_KEY, value)
+		// STEP 持久化折叠态 (V1 走 api.kv，V2 走 ctx.storage.store)
+		props.writeCollapsed(value);
 		
 		// SUBSTEP 改写箭头 glyph
 		if (arrowNode !== undefined) arrowNode.content = value ? "▶" : "▼"
@@ -419,7 +580,7 @@ function SidebarSection(props: {
 		}
 		
 		// STEP 请求重绘
-		props.api.renderer.requestRender()
+		props.requestRender();
 		
 	}
 	
@@ -497,7 +658,7 @@ function SidebarSection(props: {
 		}
 		
 		// STEP 侧边栏统一用弱化色；colorize 只影响 prompt 行的 StatusRow，不影响这里
-		const muted = props.api.theme.current.textMuted
+		const muted = props.theme().muted;
 		
 		// STEP 逐字段渲染：label / value 分离，靠 flex space-between 做列对齐
 		for (let index = 0; index < fieldRows.length; index = index + 1) {
@@ -550,16 +711,16 @@ function SidebarSection(props: {
 		}
 		
 		// SUBSTEP 标题与箭头颜色始终为 text
-		const titleColor = props.api.theme.current.text
-		if (titleNode !== undefined && titleNode.fg !== titleColor) titleNode.fg = titleColor
-		if (arrowNode !== undefined && arrowNode.fg !== titleColor) arrowNode.fg = titleColor
+		const titleColor = props.theme().text;
+		if (titleNode !== undefined && titleNode.fg !== titleColor) titleNode.fg = titleColor;
+		if (arrowNode !== undefined && arrowNode.fg !== titleColor) arrowNode.fg = titleColor;
 		
 		// SUBSTEP 缓冲动画图标：活动时显示并加载动画，闲置时隐藏；
 		// 活动判据取自读数的 active 字段，与 prompt 单行的 colorFor 同一来源
-		applySpinner(readout.active)
+		applySpinner(readout.active);
 		
 		// STEP 请求重绘
-		props.api.renderer.requestRender()
+		props.requestRender();
 		
 	}
 	
@@ -589,7 +750,7 @@ function SidebarSection(props: {
 				{/* PART 左区：箭头、标题与折叠摘要三者的相对顺序与行为保持不变 */}
 				<box flexDirection="row" gap={1}>
 					<text
-						fg={props.api.theme.current.text}
+						fg={props.theme().text}
 						ref={(ref: TextNode | undefined) => {
 							arrowNode = ref
 							// BRANCH 宿主允许回调收到 undefined (节点缺失)，此时不做任何节点成员写入
@@ -600,7 +761,7 @@ function SidebarSection(props: {
 						{""}
 					</text>
 					<text
-						fg={props.api.theme.current.text}
+						fg={props.theme().text}
 						ref={(ref: TextNode | undefined) => {
 							titleNode = ref
 							// NOTE 命令式写 content 走 stringToStyledText：整串会被包成单个纯文本 chunk，
@@ -612,7 +773,7 @@ function SidebarSection(props: {
 						{""}
 					</text>
 					<text
-						fg={props.api.theme.current.textMuted}
+						fg={props.theme().muted}
 						ref={(ref: TextNode | undefined) => {
 							summaryNode = ref
 							if (summaryNode !== undefined) summaryNode.content = ""
@@ -625,7 +786,7 @@ function SidebarSection(props: {
 				{/* PART 右区：缓冲动画图标，固定 2 列宽以吸收 braille 的 East Asian Ambiguous 宽度不确定性 */}
 				{spinnerEnabled ? (
 					<text
-						fg={(props.api.theme.current as { accent?: ColorToken }).accent ?? props.api.theme.current.text}
+						fg={props.theme().accent}
 						width={2}
 						flexShrink={0}
 						visible={spinnerActive}
@@ -654,7 +815,7 @@ function SidebarSection(props: {
 					}}
 				>
 					<text
-						fg={props.api.theme.current.textMuted}
+						fg={props.theme().muted}
 						wrapMode="none"
 						flexShrink={0}
 						ref={(ref: TextNode | undefined) => {
@@ -665,7 +826,7 @@ function SidebarSection(props: {
 						{""}
 					</text>
 					<text
-						fg={props.api.theme.current.textMuted}
+						fg={props.theme().muted}
 						wrapMode="none"
 						truncate={true}
 						flexShrink={1}
@@ -917,7 +1078,8 @@ const tui: TuiPlugin = async (api, options) => {
 				session_prompt_right(_ctx, props) {
 					return (
 						<StatusRow
-							api={api}
+							theme={() => colorsFromV1(api)}
+							requestRender={() => api.renderer.requestRender()}
 							sessionID={props.session_id}
 							state={state}
 							config={config}
@@ -940,7 +1102,10 @@ const tui: TuiPlugin = async (api, options) => {
 				[slotName](_ctx, props) {
 					return (
 						<SidebarSection
-							api={api}
+							theme={() => colorsFromV1(api)}
+							requestRender={() => api.renderer.requestRender()}
+							readCollapsed={(fallback) => api.kv.get<boolean>(KV_KEY, fallback)}
+							writeCollapsed={(value) => api.kv.set(KV_KEY, value)}
 							sessionID={props.session_id}
 							state={state}
 							config={config}
@@ -994,10 +1159,291 @@ const tui: TuiPlugin = async (api, options) => {
 	
 }
 
-/** CONST 插件模块出口：带 id 的 TUI 插件模块 */
-const plugin: TuiPluginModule & { id: string } = {
+// ===== ===== ===== ===== [V2 插件入口] ===== ===== ===== =====
+
+/**
+ * V2 插件入口：复用配置解析、指标引擎与组件，重接 V2 Context
+ * </br>与 V1 的差异：
+ * <ul>
+ *     <li>事件来自 <code>ctx.data.on</code>，经 <code>src/v2.ts</code> 适配后驱动同一套 metrics</li>
+ *     <li>槽位用 <code>ctx.ui.slot</code>：prompt.footer.status 追加、sidebar.content 前置、
+ *     sidebar.footer 以 replace 接管 (等价 V1 的 single_winner)</li>
+ *     <li>keymap 用 <code>ctx.keymap.layer</code> 的命名命令对象，字段名为 id / description /
+ *     group / palette / bind</li>
+ *     <li>折叠态持久化用 <code>ctx.storage.store("sidebar", { collapsed })</code>，
+ *     写入为异步 update；配置 sidebarCollapsed 只在存储文件不存在时作为初值</li>
+ *     <li>主题取 <code>ctx.theme</code> 的嵌套 token，经 colorsFromV2 折算为组件层 ThemeColors</li>
+ *     <li>setup 返回清理函数：退订事件与槽位、清空 map、停掉两个定时器</li>
+ * </ul>
+ * @param {V2Context} ctx V2 TUI Context
+ * @return {Promise<V2Cleanup>} cleanup 清理函数
+ * @author DeepSeek-V4.1-Flash
+ * @date 2026-12-23
+ * @note note
+ */
+const setup: V2TuiSetup = async (ctx) => {
+	// STEP 重置模块级侧边栏状态，保证同一进程内重复加载不会串状态
+	sidebarCollapsedGlobal = undefined;
+	sidebarControllers.clear();
+	sidebarTitles.clear();
+	spinnerFrame = 0;
+	
+	// STEP 解析配置并建立全局指标状态；V2 options 缺失时按空对象处理
+	const config = resolveConfig(ctx.options === undefined ? undefined : (ctx.options as Record<string, unknown>));
+	const state = freshState();
+	
+	// VAR 以 sessionID 为键的回调集合，同一会话可能同时挂载 prompt 行与侧边栏
+	const painters = new Map<string, Set<Painter>>();
+	const disposers: Array<() => void> = [];
+	
+	// SUBSTEP 登记单个会话的刷新回调
+	const registerPainter = (sessionID: string, request: (now: number, force: boolean) => void, alive?: () => boolean) => {
+		let set = painters.get(sessionID);
+		if (set === undefined) {
+			set = new Set();
+			painters.set(sessionID, set);
+		}
+		set.add({ request, alive });
+		
+	};
+	
+	// SUBSTEP 广播刷新：跳过已销毁组件的回调，全部已登记的存活回调各跑一遍
+	const requestAll = (force: boolean) => {
+		const now = Date.now();
+		for (const set of painters.values()) {
+			for (const painter of set) {
+				if (! isAliveProbe(painter.alive)) continue;
+				painter.request(now, force);
+			}
+		}
+		
+	};
+	
+	// SUBSTEP 剔除已销毁组件的悬挂登记，判据缺失时一律按存活处理
+	const pruneDestroyed = () => {
+		// PART 逐会话剔除已销毁组件的刷新回调
+		for (const [sessionID, set] of painters) {
+			for (const painter of set) {
+				if (! isAliveProbe(painter.alive)) set.delete(painter);
+			}
+			
+			// BRANCH 该会话已无任何存活回调时连键一起摘掉
+			if (set.size === 0) painters.delete(sessionID);
+			
+		}
+		
+		// PART 侧边栏两表同理：标题行节点被销毁即视为整块侧边栏已卸载
+		for (const [sessionID, spinner] of sidebarTitles) {
+			if (isAliveProbe(spinner.alive)) continue;
+			sidebarTitles.delete(sessionID);
+			sidebarControllers.delete(sessionID);
+		}
+		
+	};
+	
+	// STEP 建立 V2 持久化折叠状态：key 仅允许 [A-Za-z0-9._-]，由宿主加 plugin.<id>. 前缀
+	const [collapsedStore, updateCollapsed] = ctx.storage.store<{ collapsed: boolean }>("sidebar", {
+		initial: { collapsed: config.sidebarCollapsed },
+	});
+	sidebarCollapsedGlobal = collapsedStore.collapsed;
+	
+	// VAR 同步影子值：避免命令与组件重复写同一次折叠态
+	let persistedCollapsed = collapsedStore.collapsed;
+	
+	// SUBSTEP 写入折叠态：同值去重，异步写失败时回退影子值以便下次重试
+	const persistCollapsed = (value: boolean) => {
+		if (persistedCollapsed === value) return;
+		persistedCollapsed = value;
+		void Promise.resolve(updateCollapsed((draft) => {
+			draft.collapsed = value;
+		})).catch(() => {
+			persistedCollapsed = collapsedStore.collapsed;
+		});
+		
+	};
+	
+	// VAR 组件层主题色取值器与渲染请求器：每次调用读取最新 V2 主题
+	const themeColors = () => colorsFromV2(ctx.theme);
+	const requestRender = () => ctx.renderer.requestRender();
+	
+	// STEP 接线 V2 事件流：适配层折算 metrics 更新，这里只管刷新强度、toast 与会话回收
+	const handleEvent = (event: V2Event): void => {
+		const result = applyV2Event(state, event);
+		
+		// BRANCH 会话删除：先广播一次让 prompt 行回落占位，再摘除悬挂登记
+		if (result.deleted === true && result.sessionID !== undefined) {
+			requestAll(true);
+			painters.delete(result.sessionID);
+			sidebarControllers.delete(result.sessionID);
+			sidebarTitles.delete(result.sessionID);
+			return;
+		}
+		
+		// BRANCH 完成提示：toastOnComplete 开启且本轮有词元增量时弹 toast
+		if (config.toastOnComplete && result.completed !== undefined && result.completed.tokens > 0) {
+			const readout = buildReadout(state, result.completed.sessionID, Date.now(), config);
+			ctx.ui.toast.show({
+				message: composeLine(config.items.map((field) => ({ field, value: fieldValue(field, readout, config) })), config),
+				variant: "info",
+				duration: 5000,
+			});
+		}
+		
+		// STEP 按刷新强度驱动渲染：force 全字段强刷，throttle 只刷到期档位
+		if (result.refresh === "force") requestAll(true);
+		if (result.refresh === "throttle") requestAll(false);
+	};
+	for (const type of V2_EVENT_TYPES) {
+		disposers.push(ctx.data.on(type, handleEvent));
+	}
+	
+	// STEP 启动基准节拍：每拍先回收已销毁组件的悬挂登记，再按档位刷新
+	const timer = setInterval(() => {
+		pruneDestroyed();
+		requestAll(false);
+	}, TICK_MS);
+	
+	// STEP 启动独立动画帧定时器：sidebarSpinner=false 时整个定时器都不启动
+	let spinnerTimer: ReturnType<typeof setInterval> | undefined;
+	if (config.sidebarSpinner) {
+		spinnerTimer = setInterval(() => {
+			pruneDestroyed();
+			
+			// BRANCH 空闲门控：没有任何侧边栏实例处于活动态时直接返回
+			let hasActive = false;
+			for (const spinner of sidebarTitles.values()) {
+				if (spinner.active) {
+					hasActive = true;
+					break;
+				}
+			}
+			if (! hasActive) return;
+			
+			// STEP 帧号前进一格并取对应字符
+			spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
+			const frame = SPINNER_FRAMES[spinnerFrame];
+			
+			// STEP 只给活动态且节点已就位并仍存活的实例写内容
+			for (const spinner of sidebarTitles.values()) {
+				if (! spinner.active) continue;
+				if (spinner.spinnerNode === undefined) continue;
+				if (! isAlive(spinner.spinnerNode)) continue;
+				spinner.spinnerNode.content = frame;
+			}
+			
+			// STEP 命令式改写节点后必须显式请求重绘
+			requestRender();
+		}, SPINNER_FRAME_MS);
+	}
+	
+	// STEP 注册 prompt 槽位：追加到 prompt.footer.status；首页无会话时返回空不渲染占位指标
+	if (config.locations.includes("prompt")) {
+		disposers.push(ctx.ui.slot({
+			append: "prompt.footer.status",
+			render: (input) => {
+				const sessionID = input.sessionID;
+				if (sessionID === undefined) return null;
+				return (
+					<StatusRow
+						theme={themeColors}
+						requestRender={requestRender}
+						sessionID={sessionID}
+						state={state}
+						config={config}
+						register={registerPainter}
+					/>
+				);
+			},
+		}));
+	}
+	
+	// STEP 注册侧边栏槽位：content 前置 (排在内置区块之上)，footer 用 replace 接管
+	if (config.locations.includes("sidebar")) {
+		if (config.sidebarSlot === "footer") {
+			disposers.push(ctx.ui.slot({
+				replace: "sidebar.footer",
+				render: (input) => (
+					<SidebarSection
+						theme={themeColors}
+						requestRender={requestRender}
+						readCollapsed={(fallback) => (typeof collapsedStore.collapsed === "boolean" ? collapsedStore.collapsed : fallback)}
+						writeCollapsed={(value) => persistCollapsed(value)}
+						sessionID={input.sessionID}
+						state={state}
+						config={config}
+						register={registerPainter}
+					/>
+				),
+			}));
+		} else {
+			disposers.push(ctx.ui.slot({
+				prepend: "sidebar.content",
+				render: (input) => (
+					<SidebarSection
+						theme={themeColors}
+						requestRender={requestRender}
+						readCollapsed={(fallback) => (typeof collapsedStore.collapsed === "boolean" ? collapsedStore.collapsed : fallback)}
+						writeCollapsed={(value) => persistCollapsed(value)}
+						sessionID={input.sessionID}
+						state={state}
+						config={config}
+						register={registerPainter}
+					/>
+				),
+			}));
+		}
+	}
+	
+	// STEP 注册 V2 keymap 命令与默认键位：命名命令，字段名与 V1 不同
+	ctx.keymap.layer(() => ({
+		commands: [{
+			id: "my-opencode-tps-tui1.sidebar.toggle",
+			title: "Toggle Metrics Sidebar",
+			description: "Toggle the metrics sidebar section",
+			group: "Plugin",
+			palette: true,
+			bind: "ctrl+shift+m",
+			run() {
+				// STEP 计算新状态并同步到模块级真值
+				const current = sidebarCollapsedGlobal === undefined ? collapsedStore.collapsed : sidebarCollapsedGlobal;
+				const next = ! current;
+				sidebarCollapsedGlobal = next;
+				
+				// STEP 持久化到 V2 storage store
+				persistCollapsed(next);
+				
+				// STEP 穿透到所有已挂载的侧边栏实例
+				for (const controller of sidebarControllers.values()) {
+					controller.setCollapsed(next);
+				}
+				
+				// STEP 请求重绘
+				requestRender();
+			},
+		}],
+	}));
+	
+	// STEP 返回清理函数：退订全部事件与槽位、清空回调表、停掉节拍定时器与动画帧定时器
+	return () => {
+		for (const dispose of disposers) dispose();
+		disposers.length = 0;
+		painters.clear();
+		sidebarControllers.clear();
+		sidebarTitles.clear();
+		sidebarCollapsedGlobal = undefined;
+		clearInterval(timer);
+		
+		// BRANCH 开关关闭时帧定时器压根没启动，无需清理
+		if (spinnerTimer !== undefined) clearInterval(spinnerTimer);
+	};
+	
+};
+
+/** CONST 插件模块出口：同时挂 V1 的 tui 与 V2 的 setup，V1/V2 加载器各取所需键 */
+const plugin: TuiPluginModule & { id: string; setup: V2TuiSetup } = {
 	id: "my-opencode-tps-tui1",
 	tui,
+	setup,
 }
 
 export default plugin

@@ -54,9 +54,9 @@ const swapped = original.split("session_prompt_right").join("app_bottom");
 writeFileSync(entry, swapped);
 console.log(`槽位名替换次数 = ${original.split("session_prompt_right").length - 1}`);
 
-// SUBSTEP 写探针包的 package.json (双导出形态，与正式包一致)
+// SUBSTEP 写探针包的 package.json (TUI-only 双版本形态，不声明 "." 导出)
 
-writeFileSync(join(pkg, "package.json"), `${JSON.stringify({ name: "oc-tps-probe", version: "0.1.0", type: "module", exports: { ".": "./tui.tsx", "./tui": "./tui.tsx" } }, null, "\t")}\n`);
+writeFileSync(join(pkg, "package.json"), `${JSON.stringify({ name: "oc-tps-probe", version: "0.1.0", type: "module", exports: { "./tui": "./tui.tsx", "./package.json": "./package.json" } }, null, "\t")}\n`);
 
 // STEP 写项目级配置：用 file:// 直指探针入口，同时也把裸包名形态列出来备用
 
@@ -80,3 +80,6 @@ console.log("  opencode");
 console.log("");
 console.log("预期：首页底部出现 TPS - | AVG_TPS - | TOKEN - | ... 即说明插件本体与注册链路正常");
 console.log("      什么都没有 = 加载失败 (此时把 tui.tsx 的槽位改回 session_prompt_right 供正式使用)");
+console.log("");
+console.log("NOTE V2 探针需在隔离 XDG_CONFIG_HOME 的 opencode/cli.json 写 plugins 对象条目，");
+console.log("     并在会话界面观察 prompt.footer.status 与侧边栏 (首页无会话时不渲染占位指标)");
